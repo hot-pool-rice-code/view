@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex, nofollow">
+<title>HTML page uploader</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; padding: 20px 16px 60px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    font-size: 16px; line-height: 1.5; color: #1e293b;
+    background: linear-gradient(135deg, #ffebd9, #f4ffd9 50%, #e6fffa);
+    min-height: 100vh;
+  }
+  main { max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 0 0 12px; }
+  .muted { color: #64748b; font-size: 14px; margin: 0 0 12px; }
+  .card { background: #fff; border-radius: 18px; padding: 18px; margin: 16px 0;
+          box-shadow: 0 8px 24px -8px rgba(30,41,59,.15); }
+  button {
+    font: inherit; font-weight: 600; font-size: 15px; cursor: pointer;
+    padding: 10px 16px; border-radius: 12px; border: 0;
+    background: #4f46e5; color: #fff;
+  }
+  button:active { transform: scale(.97); }
+  button:disabled { opacity: .5; cursor: default; }
+  button.ghost { background: #f1f5f9; color: #334155; }
+  button.danger { background: #fee2e2; color: #991b1b; }
+  button.danger.armed { background: #dc2626; color: #fff; }
+  .drop {
+    display: flex; align-items: center; justify-content: center; text-align: center;
+    min-height: 150px; padding: 20px; border: 3px dashed #a5b4fc; border-radius: 16px;
+    background: #eef2ff; color: #3730a3; font-weight: 600; cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  .drop.over { background: #e0e7ff; border-color: #4f46e5; }
+  .drop.busy { pointer-events: none; }
+  .spin {
+    width: 18px; height: 18px; margin-right: 8px; vertical-align: -3px;
+    border: 3px solid #c7d2fe; border-top-color: #4f46e5; border-radius: 50%;
+    display: inline-block; animation: spin .7s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .item { border: 2px solid #e2e8f0; border-radius: 14px; padding: 12px; margin-top: 10px; }
+  .item.ok { border-color: #86efac; background: #f0fdf4; }
+  .item.err { border-color: #fca5a5; background: #fef2f2; }
+  .item .name { font-weight: 700; word-break: break-all; }
+  .item .url { font-size: 13px; color: #475569; word-break: break-all; margin: 6px 0 10px; }
+  .item .url a { color: #4338ca; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .msg { font-size: 14px; margin: 8px 0 0; }
+  .msg.err { color: #b91c1c; }
+  .empty { color: #64748b; font-style: italic; }
+</style>
+</head>
+<body>
+<main>
+  <h1>📤 HTML page uploader</h1>
+  <p class="muted">HTML file → GitHub page → a link you can open and share</p>
+
+  <section id="upload" class="card" hidden>
+    <h2>1. Upload a page</h2>
+    <label id="drop" class="drop">
+      <input id="file" type="file" accept=".html,.htm,text/html" multiple hidden>
+      <span>Drop an HTML file here<br>or <u>click to choose</u></span>
+    </label>
+    <p class="muted" style="margin-top:10px">A file with the same name keeps the same link. The new version shows up within a minute.</p>
+    <div id="results"></div>
+  </section>
+
+  <section id="list-card" class="card" hidden>
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">2. My pages</h2>
+      <button id="refresh" class="ghost">↻ Refresh</button>
+    </div>
+    <div id="list"></div>
+  </section>
+</main>
+
+<script>
+  const BUILTIN_TOKEN = '';
+  const ENCRYPTED_TOKEN = 'iDU_rwr81lg1Lc8ZJeNlIEz4f5ypkOvKR_q4fYH_JLgPQ4vIB0xNnoCteNPK9AMfMMB5D5KHohsYKzPVZjHo7Qeb4E8';
+
+  const API = 'https://api.github.com';
+  const TAG = '[page] ';
+
+  const $ = id => document.getElementById(id);
+  let token = '';
+  let pages = [];
+  let shown = 0;
+  let listReady = false;
+  const pendingDelete = new Set();
+  const PAGE_SIZE = 15;
+
+  async function gh(path, opts = {}) {
+    const headers = { 'Accept': 'application/vnd.github+json', 'Authorization': 'Bearer ' + token };
+    if (opts.body) headers['Content-Type'] = 'application/json';
+    const res = await fetch(API + path, { ...opts, headers, cache: 'no-store' });
+    if (res.status === 204) return null;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      let m = data.message || ('HTTP ' + res.status);
+      if (res.status === 401) m = 'Token is invalid or has been revoked';
+      if (res.status === 403) m += ' — the gist scope is required';
+      const err = new Error(m);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function shareLink(owner, id, file) {
+    const raw = 'https://gist.githack.com/' + owner + '/' + id + '/raw/' + encodeURIComponent(file);
+    return 'https://' + owner + '.github.io/view/#' + encodeURIComponent(raw);
+  }
+
+  function linkFromRaw(rawUrl) {
+    const m = String(rawUrl || '').match(/^https:\/\/gist\.githubusercontent\.com\/([^/]+)\/([^/]+)\/raw\/(?:[0-9a-f]{40}\/)?([^?]+)$/i);
+    if (!m) return rawUrl || '';
+    return shareLink(m[1], m[2], decodeURIComponent(m[3]));
+  }
+
+  const TR = {а:'a',б:'b',в:'v',г:'g',ґ:'g',д:'d',е:'e',є:'ye',ё:'yo',ж:'zh',з:'z',и:'i',і:'i',ї:'yi',й:'y',к:'k',л:'l',м:'m',н:'n',о:'o',п:'p',р:'r',с:'s',т:'t',у:'u',ф:'f',х:'kh',ц:'ts',ч:'ch',ш:'sh',щ:'shch',ъ:'',ы:'y',ь:'',э:'e',ю:'yu',я:'ya'};
+  function safeName(name) {
+    let base = name.replace(/\.html?$/i, '').toLowerCase();
+    base = Array.from(base).map(c => (c in TR ? TR[c] : c)).join('');
+    base = base.replace(/[^a-z0-9._-]+/g, '_').replace(/_+/g, '_').replace(/^[_.]+|[_.]+$/g, '');
+    return (base || 'page') + '.html';
+  }
+
+  function el(tag, props = {}, ...children) {
+    const e = document.createElement(tag);
+    Object.assign(e, props);
+    children.forEach(c => e.append(c));
+    return e;
+  }
+
+  async function copy(text, btn) {
+    try { await navigator.clipboard.writeText(text); }
+    catch (e) {
+      const ta = el('textarea', { value: text });
+      document.body.append(ta); ta.select();
+      try { document.execCommand('copy'); } catch (e2) {}
+      ta.remove();
+    }
+    const old = btn.textContent;
+    btn.textContent = '✅ Copied';
+    setTimeout(() => (btn.textContent = old), 1500);
+  }
+
+  function linkCard(title, url, extraButtons = []) {
+    const copyBtn = el('button', { textContent: '📋 Copy link' });
+    copyBtn.onclick = () => copy(url, copyBtn);
+    const openBtn = el('button', { textContent: 'Open', className: 'ghost' });
+    openBtn.onclick = () => window.open(url, '_blank', 'noopener');
+    return el('div', { className: 'item ok' },
+      el('div', { className: 'name', textContent: title }),
+      el('div', { className: 'url' }, el('a', { href: url, target: '_blank', rel: 'noopener', textContent: url })),
+      el('div', { className: 'row' }, copyBtn, openBtn, ...extraButtons));
+  }
+
+  function errCard(title, message) {
+    return el('div', { className: 'item err' },
+      el('div', { className: 'name', textContent: title }),
+      el('div', { className: 'msg err', textContent: '❌ ' + message }));
+  }
+
+  // ---------- Auth ----------
+  async function signIn(t) {
+    token = t.trim();
+    try {
+      await gh('/user');
+      $('upload').hidden = false;
+      $('list-card').hidden = false;
+      await loadList();
+    } catch (e) {
+      token = '';
+      $('upload').hidden = false;
+      $('results').append(errCard('Upload unavailable', e.message));
+    }
+  }
+
+  // ---------- List ----------
+  async function fetchGists() {
+    let page = 1, all = [];
+    while (page <= 10) {
+      const batch = await gh('/gists?per_page=100&page=' + page);
+      all = all.concat(batch);
+      if (!batch.length || batch.length < 100) break;
+      page++;
+    }
+    return all;
+  }
+
+  function toPage(g) {
+    const file = Object.values(g.files || {})[0];
+    if (!file) return null;
+    const owner = g.owner && g.owner.login;
+    const url = owner ? shareLink(owner, g.id, file.filename) : linkFromRaw(file.raw_url);
+    return { id: g.id, name: file.filename, date: g.updated_at || g.created_at || '', url };
+  }
+
+  function byNewest(a, b) {
+    if (a.date !== b.date) return a.date < b.date ? 1 : -1;
+    return a.name.localeCompare(b.name, 'en');
+  }
+
+  async function loadList() {
+    const list = $('list');
+    listReady = false;
+    list.replaceChildren(statusLine('Loading the list…'));
+    try {
+      const all = await fetchGists();
+      for (const id of pendingDelete) {
+        if (!all.some(g => g.id === id)) pendingDelete.delete(id);
+      }
+      pages = all
+        .filter(g => {
+          const d = g.description || '';
+          return (d.startsWith(TAG) || d.startsWith('[lesson] ')) && !pendingDelete.has(g.id);
+        })
+        .map(toPage)
+        .filter(Boolean)
+        .sort(byNewest);
+      renderList();
+    } catch (e) {
+      list.innerHTML = '';
+      list.append(errCard('Could not load the list', e.message));
+    }
+  }
+
+  function renderList() {
+    const list = $('list');
+    list.innerHTML = '';
+    shown = 0;
+    listReady = false;
+    if (!pages.length) {
+      list.append(el('p', { className: 'empty', textContent: 'No pages uploaded yet.' }));
+      return;
+    }
+    listReady = true;
+    showMore();
+  }
+
+  function showMore() {
+    if (!listReady || shown >= pages.length) return;
+    const list = $('list');
+    const slice = pages.slice(shown, shown + PAGE_SIZE);
+    shown += slice.length;
+    slice.forEach(p => {
+      const del = el('button', { textContent: '🗑 Delete', className: 'danger' });
+      del.onclick = () => removePage(p);
+      list.append(linkCard(p.name, p.url, [del]));
+    });
+    requestAnimationFrame(() => {
+      if (listReady && shown < pages.length && document.documentElement.scrollHeight <= window.innerHeight + 80) showMore();
+    });
+  }
+
+  function removePage(p) {
+    pendingDelete.add(p.id);
+    pages = pages.filter(x => x.id !== p.id);
+    renderList();
+    gh('/gists/' + p.id, { method: 'DELETE' }).catch(e => {
+      if (e.status === 404) return;
+      pendingDelete.delete(p.id);
+      pages.push(p);
+      pages.sort(byNewest);
+      renderList();
+      $('list').prepend(errCard(p.name, 'Could not delete: ' + e.message));
+    });
+  }
+
+  // ---------- Upload ----------
+  async function saveGist(name, content, existingId) {
+    const files = { [name]: { content } };
+    return existingId
+      ? gh('/gists/' + existingId, { method: 'PATCH', body: JSON.stringify({ description: TAG + name, files }) })
+      : gh('/gists', { method: 'POST', body: JSON.stringify({ description: TAG + name, public: false, files }) });
+  }
+
+  function statusLine(text) {
+    const line = el('p', { className: 'muted', style: 'margin:0' });
+    const mark = document.createElement('i');
+    mark.className = 'spin';
+    line.append(mark, document.createTextNode(text));
+    return line;
+  }
+
+  function setDropStatus(text) {
+    const span = $('drop').querySelector('span');
+    if (!text) {
+      span.innerHTML = 'Drop an HTML file here<br>or <u>click to choose</u>';
+      return;
+    }
+    const mark = document.createElement('i');
+    mark.className = 'spin';
+    span.replaceChildren(mark, document.createTextNode(text));
+  }
+
+  async function uploadFiles(fileList) {
+    const files = Array.from(fileList).filter(f => /\.html?$/i.test(f.name) || f.type === 'text/html');
+    if (!files.length) {
+      $('results').prepend(errCard('File not accepted', 'An .html file is required'));
+      return;
+    }
+    $('drop').classList.add('busy');
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        const name = safeName(f.name);
+        setDropStatus('Uploading ' + (i + 1) + ' of ' + files.length + ': ' + name + '…');
+        try {
+          const content = await f.text();
+          const existing = pages.find(p => p.name === name);
+          const saved = await saveGist(name, content, existing && existing.id);
+          const owner = saved.owner && saved.owner.login;
+          const url = owner ? shareLink(owner, saved.id, name) : '';
+          const title = (existing ? '🔄 Updated: ' : '✅ Uploaded: ') + name;
+          $('results').prepend(linkCard(title, url));
+        } catch (e) {
+          $('results').prepend(errCard(f.name, e.message));
+        }
+      }
+    } finally {
+      $('drop').classList.remove('busy');
+      setDropStatus('');
+      $('file').value = '';
+    }
+    await loadList();
+  }
+
+  // ---------- Wiring ----------
+  $('refresh').onclick = loadList;
+  $('file').onchange = e => uploadFiles(e.target.files);
+
+  const drop = $('drop');
+  ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+  drop.addEventListener('drop', e => uploadFiles(e.dataTransfer.files));
+  // Avoid the browser opening a file dropped outside the zone.
+  window.addEventListener('dragover', e => e.preventDefault());
+  window.addEventListener('drop', e => e.preventDefault());
+  window.addEventListener('scroll', () => {
+    if (!listReady || shown >= pages.length) return;
+    if (document.documentElement.scrollHeight - window.innerHeight - window.scrollY < 400) showMore();
+  }, { passive: true });
+
+  function b64urlToBytes(s) {
+    const pad = s.length % 4 === 0 ? '' : '='.repeat(4 - (s.length % 4));
+    const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/') + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function openToken() {
+    if (BUILTIN_TOKEN) return BUILTIN_TOKEN;
+    const secret = location.hash.replace(/^#/, '');
+    if (!ENCRYPTED_TOKEN || !secret) throw new Error('This uploader opens only with your private link.');
+    try {
+      const key = await crypto.subtle.importKey('raw', b64urlToBytes(secret), 'AES-GCM', false, ['decrypt']);
+      const buf = b64urlToBytes(ENCRYPTED_TOKEN);
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, key, buf.slice(12));
+      return new TextDecoder().decode(plain);
+    } catch (e) {
+      throw new Error('This uploader opens only with your private link.');
+    }
+  }
+
+  openToken().then(signIn).catch(e => {
+    $('upload').hidden = false;
+    $('results').append(errCard('Upload unavailable', e.message));
+  });
+</script>
+</body>
+</html>
